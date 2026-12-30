@@ -1,0 +1,52 @@
+[package]
+name = "dump"
+version = "0.2.7"
+description = "Dump — a tiny companion island for your AI agents"
+authors = ["Dump"]
+edition = "2021"
+default-run = "dump"
+
+[lib]
+name = "dump_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "dump-hook"
+path = "src/bin/dump-hook.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt-multi-thread", "macros", "sync"] }
+dirs = "5"
+uuid = { version = "1", features = ["v4"] }
+keyring = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Local OpenCode credential lookup (opencode.db) for the OpenCode Go usage card.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse"] }
+# The music controls (media.rs): the system media session any player publishes
+# to (SMTC) and the master volume of the default output (Core Audio).
+windows = { version = "0.61", features = [
+  "Foundation",
+  "Media",
+  "Media_Control",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+] }

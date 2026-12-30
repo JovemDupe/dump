@@ -1,0 +1,27 @@
+{
+  "name": "dump",
+  "private": true,
+  "version": "0.2.7",
+  "type": "module",
+  "description": "Dump — a companion that lives at the top of your screen",
+  "scripts": {
+    "sidecar": "node scripts/sidecar.mjs",
+    "predev": "npm run sidecar",
+    "prebuild": "npm run sidecar",
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "typescript": "^5.6",
+    "vite": "^6",
+    "vitest": "^5.1.2"
+  }
+}
