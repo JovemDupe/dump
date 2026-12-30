@@ -29,9 +29,15 @@ export const AUTO_MODEL = "auto";
 
 // OpenCode Go models currently unlimited ("∞") on the user's OpenCode Go:
 // used for EVERYTHING related to Dump for now (relax when going public).
+export const OPENCODE_GO_PREFIX = "opencode-go/";
 export const BEAM_MODEL_ID = "opencode-go/beam-contributor";
-export const SUBQ_MODEL_ID = "opencode-go/subq-savant-1.4-free";
+export const SUBQ_MODEL_ID = "opencode-go/subq-savant-1.4";
 export const ICEMAN_MODEL_ID = "opencode-go/iceman-contributor-free";
+
+/** True for models served only through an OpenCode Go subscription. */
+export function isGoModel(model: ChatModel): boolean {
+  return model.id.startsWith(OPENCODE_GO_PREFIX);
+}
 
 export const BEAM_MODEL: ChatModel = {
   id: BEAM_MODEL_ID,
@@ -45,10 +51,10 @@ export const BEAM_MODEL: ChatModel = {
 
 export const SUBQ_MODEL: ChatModel = {
   id: SUBQ_MODEL_ID,
-  name: "SubQ Savant 1.4 Free",
+  name: "SubQ Savant 1.4",
   tier: "free",
   limited: false,
-  note: "OpenCode Go (subq-savant-1.4-free): sem limite de uso agora — enxerga imagens; padrão do Guia/Tela",
+  note: "OpenCode Go (subq-savant-1.4): sem limite de uso agora — enxerga imagens; padrão do Guia/Tela",
   power: 3,
   vision: true,
 };
@@ -68,9 +74,11 @@ export const DEFAULT_FREE_MODEL: ChatModel = {
   name: "DeepSeek V4.1 Flash",
   tier: "free",
   limited: true,
-  note: "grátis, mas com limite de uso do modo gratuito (não é ilimitado) — ideal para respostas curtas e rápidas",
+  note: "grátis, mas com limite diário de uso (não é ilimitado) — respostas curtas e rápidas; também enxerga imagens",
   power: 1,
-  vision: false,
+  // The OpenCode Zen catalog lists image/png, jpeg, gif and webp input for
+  // this free model, so it is also the vision fallback when there is no Go.
+  vision: true,
 };
 
 export const CHAT_MODELS: ChatModel[] = [
@@ -227,10 +235,17 @@ export function autoModelFor(text: string, hasContext = false, models: ChatModel
 // ── Limit detection + temporary cooldown for exhausted models ───────────────
 
 const LIMIT_RE = /(limit|quota|exceed|esgotad|rate.?limit|too many requests|429|usage|credit|billing|insufficient|402|payment|subscription|upgrade)/i;
+const UNAVAILABLE_RE =
+  /(model unavailable|provider\.no-route|model not found|unknown model|no such model|provider not found|no provider)/i;
 
 /** True when an error message looks like a quota/limit/billing exhaustion. */
 export function isLimitError(message: string): boolean {
   return LIMIT_RE.test(message);
+}
+
+/** True when OpenCode rejected the model/provider itself (not a usage limit). */
+export function isModelUnavailableError(message: string): boolean {
+  return !LIMIT_RE.test(message) && UNAVAILABLE_RE.test(message);
 }
 
 const MODEL_COOLDOWN_KEY = "dump:chatModelCooldown";
@@ -281,9 +296,9 @@ export function modelsAvailable(now = Date.now()): ChatModel[] {
  * still available; a free-tier exhaustion falls back to the least powerful
  * available model (DeepSeek V4 Pro), which the UI warns about.
  */
-export function fallbackModel(failedId: string, now = Date.now()): ChatModel | null {
+export function fallbackModel(failedId: string, now = Date.now(), pool?: ChatModel[]): ChatModel | null {
   const failed = modelById(failedId);
-  const available = modelsAvailable(now).filter((m) => m.id !== failedId);
+  const available = (pool ?? modelsAvailable(now)).filter((m) => m.id !== failedId);
   if (available.length === 0) return null;
   const free = available.find((m) => m.tier === "free");
   if (failed && failed.tier !== "free" && free) return free;
@@ -297,8 +312,12 @@ export function fallbackModel(failedId: string, now = Date.now()): ChatModel | n
  * Pick a vision-capable model that is not cooling down. Keeps `preferredId`
  * when it can see images; otherwise picks the strongest available vision model.
  */
-export function pickVisionModel(preferredId?: string | null, now = Date.now()): ChatModel | undefined {
-  const available = modelsAvailable(now).filter((m) => m.vision);
+export function pickVisionModel(
+  preferredId?: string | null,
+  now = Date.now(),
+  models?: ChatModel[],
+): ChatModel | undefined {
+  const available = (models ?? modelsAvailable(now)).filter((m) => m.vision);
   if (preferredId) {
     const pref = available.find((m) => m.id === preferredId);
     if (pref) return pref;

@@ -54,23 +54,381 @@ pub(crate) fn command_works(program: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn parse_opencode_version(stdout: &str) -> String {
+    stdout
+        .trim()
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_start_matches('v')
+        .to_string()
+}
+
+fn version_major(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.trim().parse::<u32>().ok()
+}
+
+/// OpenCode 1.x has no `--standalone` flag (2.x added it); unknown versions
+/// keep the 2.x flags so existing behaviour is preserved.
+fn supports_standalone(major: Option<u32>) -> bool {
+    major != Some(1)
+}
+
+fn opencode_run_args(
+    model: Option<&str>,
+    agent: Option<&str>,
+    standalone: bool,
+    session: Option<&str>,
+    image: Option<&str>,
+    message: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
+    if let Some(m) = model {
+        args.push("--model".into());
+        args.push(m.into());
+    }
+    if let Some(a) = agent {
+        // --standalone (OpenCode 2.x only) runs a private server so the inline
+        // agent config (OPENCODE_CONFIG_CONTENT) is actually loaded; the shared
+        // background service ignores it. 1.x has no such flag and loads the
+        // inline config on its own.
+        if standalone {
+            args.push("--standalone".into());
+        }
+        args.push("--agent".into());
+        args.push(a.into());
+    }
+    if let Some(sid) = session.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--session".into());
+        args.push(sid.into());
+    }
+    if let Some(path) = image {
+        args.push("--file".into());
+        args.push(path.into());
+    }
+    args.push(message.into());
+    args
+}
+
+fn opencode_error_message(v: &serde_json::Value) -> Option<String> {
+    // OpenCode 2.x puts it at /error/message; older 1.x events used
+    // /error/data/message; some emitters use a plain top-level message.
+    for pointer in ["/error/message", "/error/data/message", "/message"] {
+        if let Some(s) = v.pointer(pointer).and_then(|x| x.as_str()) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    if let Some(s) = v.get("error").and_then(|x| x.as_str()) {
+        let s = s.trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn split_path_list(raw: &str) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for part in raw.split(';') {
+        let p = part.trim().trim_matches('"').trim();
+        if p.is_empty() {
+            continue;
+        }
+        let path = std::path::PathBuf::from(p);
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn expand_percent_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input.as_bytes()[i] == b'%' {
+            if let Some(rel_end) = input[i + 1..].find('%') {
+                let end = i + 1 + rel_end;
+                let name = &input[i + 1..end];
+                if !name.is_empty() && !name.contains(['\\', '/']) {
+                    if let Ok(val) = std::env::var(name) {
+                        out.push_str(&val);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Native `.exe` targets referenced by a `.cmd`/`.bat` shim (quoted paths).
+/// We resolve them instead of running the shim so user message text never
+/// goes through cmd.exe.
+fn shim_exe_targets(text: &str, shim_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for segment in text.split('"') {
+        if !segment.to_ascii_lowercase().contains(".exe") {
+            continue;
+        }
+        let mut expanded = segment.trim().to_string();
+        for token in ["%~dp0", "%dp0%"] {
+            let mut from = 0;
+            loop {
+                let lower = expanded.to_ascii_lowercase();
+                let Some(idx) = lower[from..].find(token) else {
+                    break;
+                };
+                let start = from + idx;
+                let dir = shim_dir.to_string_lossy().to_string();
+                expanded.replace_range(start..start + token.len(), &dir);
+                from = start + dir.len();
+            }
+        }
+        let candidate = std::path::PathBuf::from(&expanded);
+        if !candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let candidate = if candidate.is_absolute() {
+            candidate
+        } else {
+            shim_dir.join(expanded.trim_start_matches(['\\', '/']))
+        };
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn resolve_shim_exe(shim: &std::path::Path) -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(shim).ok()?;
+    let dir = shim.parent()?;
+    shim_exe_targets(&text, dir).into_iter().find(|p| p.is_file())
+}
+
+fn dir_opencode_candidates(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        out.push(dir.join("opencode.exe"));
+        out.push(
+            dir.join("node_modules")
+                .join("@opencode")
+                .join("cli")
+                .join("bin")
+                .join("opencode.exe"),
+        );
+        out.push(
+            dir.join("node_modules")
+                .join("opencode-ai")
+                .join("bin")
+                .join("opencode.exe"),
+        );
+        for shim_name in ["opencode.cmd", "opencode.bat"] {
+            let shim = dir.join(shim_name);
+            if shim.is_file() {
+                if let Some(exe) = resolve_shim_exe(&shim) {
+                    out.push(exe);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        out.push(dir.join("opencode"));
+        out.push(
+            dir.join("node_modules")
+                .join("@opencode")
+                .join("cli")
+                .join("bin")
+                .join("opencode"),
+        );
+        out.push(
+            dir.join("node_modules")
+                .join("opencode-ai")
+                .join("bin")
+                .join("opencode"),
+        );
+    }
+    out
+}
+
+fn version_sort_key(name: &str) -> Vec<u32> {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect()
+}
+
+#[cfg(windows)]
+fn desktop_cli_bins(cli_root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(cli_root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(Vec<u32>, std::path::PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (version_sort_key(&e.file_name().to_string_lossy()), e.path()))
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    dirs.into_iter()
+        .map(|(_, dir)| dir.join("opencode-cli.exe"))
+        .collect()
+}
+
+fn push_unique(out: &mut Vec<std::path::PathBuf>, p: std::path::PathBuf) {
+    if !out.contains(&p) {
+        out.push(p);
+    }
+}
+
+fn opencode_candidates_from_dirs(
+    home: Option<&std::path::Path>,
+    local: Option<&std::path::Path>,
+    roaming: Option<&std::path::Path>,
+    program_data: Option<&std::path::Path>,
+    path_dirs: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for dir in path_dirs {
+        for c in dir_opencode_candidates(dir) {
+            push_unique(&mut out, c);
+        }
+    }
+    if let Some(roaming) = roaming {
+        // npm -g lives here by default even when the folder is missing from a
+        // stale PATH (Dump was already open when OpenCode was installed).
+        for c in dir_opencode_candidates(&roaming.join("npm")) {
+            push_unique(&mut out, c);
+        }
+    }
+    if let Some(home) = home {
+        #[cfg(windows)]
+        {
+            push_unique(&mut out, home.join(".opencode").join("bin").join("opencode.exe"));
+            push_unique(&mut out, home.join(".local").join("bin").join("opencode.exe"));
+            push_unique(&mut out, home.join(".bun").join("bin").join("opencode.exe"));
+            push_unique(&mut out, home.join("scoop").join("shims").join("opencode.exe"));
+        }
+        #[cfg(not(windows))]
+        {
+            push_unique(&mut out, home.join(".opencode").join("bin").join("opencode"));
+            push_unique(&mut out, home.join(".local").join("bin").join("opencode"));
+            push_unique(&mut out, home.join(".bun").join("bin").join("opencode"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        for var in ["SCOOP", "SCOOP_GLOBAL"] {
+            if let Some(root) = std::env::var_os(var) {
+                push_unique(
+                    &mut out,
+                    std::path::PathBuf::from(root).join("shims").join("opencode.exe"),
+                );
+            }
+        }
+    }
+    if let Some(local) = local {
+        #[cfg(windows)]
+        {
+            push_unique(&mut out, local.join("Programs").join("opencode").join("opencode.exe"));
+            push_unique(&mut out, local.join("opencode").join("bin").join("opencode.exe"));
+            push_unique(
+                &mut out,
+                local.join("Microsoft").join("WinGet").join("Links").join("opencode.exe"),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            push_unique(&mut out, local.join("Programs").join("opencode").join("opencode"));
+            push_unique(&mut out, local.join("opencode").join("bin").join("opencode"));
+        }
+    }
+    if let Some(pd) = program_data {
+        #[cfg(windows)]
+        push_unique(&mut out, pd.join("chocolatey").join("bin").join("opencode.exe"));
+    }
+    if let Some(roaming) = roaming {
+        #[cfg(windows)]
+        {
+            for c in desktop_cli_bins(&roaming.join("ai.opencode.desktop").join("cli")) {
+                push_unique(&mut out, c);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_path_dirs() -> Vec<std::path::PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+    let mut raw: Vec<String> = Vec::new();
+    // Read the registry PATH fresh: Dump is often already running when the
+    // user installs OpenCode, and its process PATH is then stale.
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(env) = hkcu.open_subkey("Environment") {
+        if let Ok(p) = env.get_value::<String, _>("Path") {
+            raw.push(expand_percent_vars(&p));
+        }
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        raw.push(p.to_string_lossy().to_string());
+    }
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if let Ok(env) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment") {
+        if let Ok(p) = env.get_value::<String, _>("Path") {
+            raw.push(expand_percent_vars(&p));
+        }
+    }
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for chunk in raw {
+        for dir in split_path_list(&chunk) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+fn collect_opencode_candidates() -> Vec<std::path::PathBuf> {
+    let home = dirs::home_dir();
+    let local = dirs::data_local_dir();
+    let roaming = dirs::config_dir();
+    let program_data = std::env::var_os("ProgramData").map(std::path::PathBuf::from);
+    #[cfg(windows)]
+    let path_dirs = windows_path_dirs();
+    #[cfg(not(windows))]
+    let path_dirs: Vec<std::path::PathBuf> = Vec::new();
+    opencode_candidates_from_dirs(
+        home.as_deref(),
+        local.as_deref(),
+        roaming.as_deref(),
+        program_data.as_deref(),
+        &path_dirs,
+    )
+}
+
 fn find_opencode() -> Option<std::path::PathBuf> {
     if command_works("opencode") {
         return Some(std::path::PathBuf::from("opencode"));
     }
-    let exe = if cfg!(windows) { "opencode.exe" } else { "opencode" };
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".bun").join("bin").join("opencode.exe"));
-        candidates.push(home.join(".bun").join("bin").join("opencode"));
-        candidates.push(home.join(".opencode").join("bin").join("opencode"));
-        candidates.push(home.join(".local").join("bin").join("opencode"));
-    }
-    if let Some(local) = dirs::data_local_dir() {
-        candidates.push(local.join("Programs").join("opencode").join(exe));
-        candidates.push(local.join("opencode").join("bin").join(exe));
-    }
-    for c in candidates {
+    for c in collect_opencode_candidates() {
         if c.is_file() && command_works(c.to_string_lossy().as_ref()) {
             return Some(c);
         }
@@ -78,29 +436,23 @@ fn find_opencode() -> Option<std::path::PathBuf> {
     None
 }
 
+fn opencode_version(bin: &std::path::Path) -> String {
+    hidden_command(bin.to_string_lossy().as_ref())
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| parse_opencode_version(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 pub fn opencode_info() -> OpenCodeInfo {
     match find_opencode() {
-        Some(bin) => {
-            let version = hidden_command(bin.to_string_lossy().as_ref())
-                .arg("--version")
-                .output()
-                .ok()
-                .map(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    s.split_whitespace()
-                        .last()
-                        .unwrap_or("")
-                        .trim_start_matches('v')
-                        .to_string()
-                })
-                .unwrap_or_default();
-            OpenCodeInfo {
-                available: true,
-                version,
-                path: bin.to_string_lossy().to_string(),
-            }
-        }
+        Some(bin) => OpenCodeInfo {
+            available: true,
+            version: opencode_version(&bin),
+            path: bin.to_string_lossy().to_string(),
+        },
         None => OpenCodeInfo {
             available: false,
             version: String::new(),
@@ -285,28 +637,22 @@ fn run_opencode_chat(
     inline_config: Option<String>,
 ) -> Result<OpenCodeReply, String> {
     let bin = find_opencode()
-        .ok_or_else(|| "OpenCode não encontrado neste PC (instale de opencode.ai)".to_string())?;
-    let mut cmd = hidden_command(bin.to_string_lossy().as_ref());
-    cmd.arg("run").arg("--format").arg("json");
-    if let Some(m) = model.as_deref() {
-        cmd.arg("--model").arg(m);
-    }
-    if let Some(a) = agent.as_deref() {
-        // --standalone runs a private server so the inline no-tools agent
-        // config (OPENCODE_CONFIG_CONTENT) is actually loaded (the shared
-        // background service would ignore it).
-        cmd.arg("--standalone").arg("--agent").arg(a);
-    }
+        .ok_or_else(|| "OpenCode não encontrado neste PC (instale em opencode.ai e reabra o Dump)".to_string())?;
+    let bin_label = bin.to_string_lossy().to_string();
+    let mut cmd = hidden_command(&bin_label);
+    let version = opencode_version(&bin);
+    let standalone = supports_standalone(version_major(&version));
+    cmd.args(opencode_run_args(
+        model.as_deref(),
+        agent.as_deref(),
+        standalone,
+        session.as_deref(),
+        image.as_deref(),
+        &message,
+    ));
     if let Some(cfg) = inline_config.as_deref() {
         cmd.env("OPENCODE_CONFIG_CONTENT", cfg);
     }
-    if let Some(sid) = session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.arg("--session").arg(sid);
-    }
-    if let Some(path) = image.as_deref() {
-        cmd.arg("--file").arg(path);
-    }
-    cmd.arg(&message);
     if let Some(home) = dirs::home_dir() {
         cmd.current_dir(home);
     }
@@ -387,13 +733,8 @@ fn run_opencode_chat(
                     );
                 }
                 "error" => {
-                    let msg = v
-                        .pointer("/error/data/message")
-                        .and_then(|x| x.as_str())
-                        .or_else(|| v.get("message").and_then(|x| x.as_str()))
-                        .or_else(|| v.get("error").and_then(|x| x.as_str()))
-                        .unwrap_or("erro no OpenCode")
-                        .to_string();
+                    let msg = opencode_error_message(&v)
+                        .unwrap_or_else(|| "erro no OpenCode".to_string());
                     err_msg = Some(msg);
                 }
                 _ => {
@@ -460,5 +801,182 @@ fn tool_activity(tool: &str) -> &'static str {
         "task" => "Delegando tarefa",
         "todowrite" => "Organizando o plano",
         _ => "Trabalhando",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn parses_version_from_v1_and_v2_output() {
+        assert_eq!(parse_opencode_version("opencode v2.6.4\n"), "2.6.4");
+        assert_eq!(parse_opencode_version("1.19.6\n"), "1.19.6");
+        assert_eq!(parse_opencode_version(""), "");
+        assert_eq!(version_major("2.6.4"), Some(2));
+        assert_eq!(version_major("1.19.6"), Some(1));
+        assert_eq!(version_major(""), None);
+    }
+
+    #[test]
+    fn standalone_flag_only_for_v2() {
+        assert!(!supports_standalone(version_major("1.19.6")));
+        assert!(supports_standalone(version_major("2.6.4")));
+        assert!(supports_standalone(None));
+
+        let v1 = opencode_run_args(
+            Some("m"),
+            Some("dump"),
+            supports_standalone(version_major("1.19.6")),
+            None,
+            None,
+            "oi",
+        );
+        assert_eq!(v1, vec!["run", "--format", "json", "--model", "m", "--agent", "dump", "oi"]);
+
+        let v2 = opencode_run_args(
+            Some("m"),
+            Some("dump"),
+            true,
+            Some(" ses_1 "),
+            Some("img.png"),
+            "oi",
+        );
+        assert_eq!(
+            v2,
+            vec![
+                "run", "--format", "json", "--model", "m", "--standalone", "--agent", "dump", "--session",
+                "ses_1", "--file", "img.png", "oi"
+            ]
+        );
+
+        let no_agent = opencode_run_args(None, None, true, Some("   "), None, "oi");
+        assert_eq!(no_agent, vec!["run", "--format", "json", "oi"]);
+    }
+
+    #[test]
+    fn extracts_real_error_message_from_v2_and_v1_events() {
+        let v2 = json!({"type":"error","sessionID":"ses_1","error":{"type":"provider.no-route","message":"Model unavailable: opencode-go/beam-contributor"}});
+        assert_eq!(
+            opencode_error_message(&v2).as_deref(),
+            Some("Model unavailable: opencode-go/beam-contributor")
+        );
+        let v1 = json!({"type":"error","error":{"name":"ProviderModelNotFoundError","data":{"message":"Model not found"}}});
+        assert_eq!(opencode_error_message(&v1).as_deref(), Some("Model not found"));
+        let flat = json!({"type":"error","error":"falhou"});
+        assert_eq!(opencode_error_message(&flat).as_deref(), Some("falhou"));
+        let top = json!({"type":"error","message":"top"});
+        assert_eq!(opencode_error_message(&top).as_deref(), Some("top"));
+        assert_eq!(opencode_error_message(&json!({"type":"error"})), None);
+    }
+
+    #[test]
+    fn splits_windows_path_list() {
+        let dirs = split_path_list(" C:\\a ; \"C:\\b c\"; ; C:\\a ");
+        assert_eq!(dirs, vec![PathBuf::from("C:\\a"), PathBuf::from("C:\\b c")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_exe_target_from_cmd_shim() {
+        let dir = Path::new(r"C:\Users\me\AppData\Roaming\npm");
+        let text = "@ECHO off\r\nGOTO start\r\n:start\r\n\"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" %*\r\n";
+        let targets = shim_exe_targets(text, dir);
+        assert_eq!(
+            targets.first(),
+            Some(&dir.join("node_modules").join("@opencode").join("cli").join("bin").join("opencode.exe"))
+        );
+        let other = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%~dp0\\..\\global\\5\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" %*";
+        let t2 = shim_exe_targets(other, dir);
+        assert!(t2.iter().any(|p| p.ends_with(
+            Path::new("node_modules").join("@opencode").join("cli").join("bin").join("opencode.exe")
+        )));
+        assert!(shim_exe_targets("@echo off\r\necho nothing\r\n", dir).is_empty());
+    }
+
+    #[test]
+    fn sorts_desktop_cli_version_dirs_newest_first() {
+        let mut names = vec![
+            "2.2.0-x64".to_string(),
+            "2.10.0-x64".to_string(),
+            "2.5.1-x64".to_string(),
+        ];
+        names.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+        assert_eq!(names, vec!["2.10.0-x64", "2.5.1-x64", "2.2.0-x64"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_candidates_cover_common_installs() {
+        let home = Path::new(r"C:\Users\me");
+        let local = Path::new(r"C:\Users\me\AppData\Local");
+        let roaming = Path::new(r"C:\Users\me\AppData\Roaming");
+        let program_data = Path::new(r"C:\ProgramData");
+        let path_dirs = vec![PathBuf::from(r"C:\Tools\opencode")];
+        let candidates = opencode_candidates_from_dirs(
+            Some(home),
+            Some(local),
+            Some(roaming),
+            Some(program_data),
+            &path_dirs,
+        );
+        let expected = [
+            PathBuf::from(r"C:\Tools\opencode\opencode.exe"),
+            home.join(".opencode").join("bin").join("opencode.exe"),
+            home.join(".local").join("bin").join("opencode.exe"),
+            home.join(".bun").join("bin").join("opencode.exe"),
+            home.join("scoop").join("shims").join("opencode.exe"),
+            local.join("Programs").join("opencode").join("opencode.exe"),
+            local.join("opencode").join("bin").join("opencode.exe"),
+            local.join("Microsoft").join("WinGet").join("Links").join("opencode.exe"),
+            program_data.join("chocolatey").join("bin").join("opencode.exe"),
+            roaming
+                .join("npm")
+                .join("node_modules")
+                .join("@opencode")
+                .join("cli")
+                .join("bin")
+                .join("opencode.exe"),
+            roaming
+                .join("npm")
+                .join("node_modules")
+                .join("opencode-ai")
+                .join("bin")
+                .join("opencode.exe"),
+        ];
+        for e in expected {
+            assert!(candidates.contains(&e), "missing candidate {e:?}");
+        }
+        assert!(candidates
+            .iter()
+            .all(|c| c.extension().map(|x| x != "cmd").unwrap_or(true)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dir_candidates_resolve_npm_shim_to_native_exe() {
+        let base = std::env::temp_dir().join(format!("dump-oc-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("node_modules").join("@opencode").join("cli").join("bin")).unwrap();
+        let native = base
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli")
+            .join("bin")
+            .join("opencode.exe");
+        std::fs::write(&native, b"").unwrap();
+        std::fs::write(
+            base.join("opencode.cmd"),
+            "\"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" %*\r\n",
+        )
+        .unwrap();
+        let got = dir_opencode_candidates(&base);
+        assert!(got.contains(&native), "got {got:?}");
+        assert!(got
+            .iter()
+            .all(|c| c.extension().map(|x| x != "cmd").unwrap_or(true)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

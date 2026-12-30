@@ -416,8 +416,10 @@
                     <span class="micro">sem chave de API</span>
                   </div>
                   <p>
-                    Usa o OpenCode instalado no seu PC, com o seu login e os seus modelos, sem chave de API.
-                    Se o status mostrar “OpenCode não encontrado neste PC”, o CLI ainda não está na máquina.
+                    Usa o OpenCode instalado no seu PC (versões 1.x e 2.x), com o seu login e os seus modelos,
+                    sem chave de API. Sem OpenCode Go ativo, o modo automático usa os modelos grátis do OpenCode
+                    (DeepSeek V4.1 Flash, texto e imagens, com limite diário). Se o status mostrar “OpenCode não
+                    encontrado neste PC”, o CLI ainda não está na máquina.
                   </p>
                 </div>
                 <div class="choice">
@@ -436,9 +438,10 @@
                 <p>
                   <strong>Passo importante do modo Direto:</strong> o botão <strong>Conectar direto</strong>
                   só detecta o OpenCode CLI: ele não baixa nem instala nada. Instale primeiro o OpenCode pelo
-                  <a href="https://opencode.ai" target="_blank" rel="noopener">opencode.ai</a>, faça login uma
-                  vez e só então clique em <strong>Conectar direto</strong>. Numa máquina sem o CLI, use o modo
-                  <strong>API key</strong> do OpenCode Go, que funciona sem instalar nada.
+                  <a href="https://opencode.ai" target="_blank" rel="noopener">opencode.ai</a> (script oficial,
+                  npm, Bun, app desktop, Scoop, Chocolatey ou WinGet), faça login uma vez (os modelos grátis
+                  funcionam sem login) e só então clique em <strong>Conectar direto</strong>. Numa máquina sem o
+                  CLI, use o modo <strong>API key</strong> do OpenCode Go, que funciona sem instalar nada.
                 </p>
               </div>
               <p class="step-foot">
@@ -685,10 +688,11 @@
               <p>
                 O <strong>Conectar direto</strong> só detecta um OpenCode CLI já instalado: ele não baixa
                 nem instala o OpenCode. Instale primeiro o OpenCode pelo
-                <a href="https://opencode.ai" target="_blank" rel="noopener">opencode.ai</a>, faça login e
-                clique de novo em <strong>Conectar direto</strong>. A mensagem “OpenCode não encontrado
-                neste PC” aparece quando o CLI não está no PATH nem nas pastas padrão. Sem o CLI, o chat
-                funciona pelo modo <strong>API key</strong> do OpenCode Go.
+                <a href="https://opencode.ai" target="_blank" rel="noopener">opencode.ai</a> (script oficial,
+                npm, Bun, app desktop, Scoop, Chocolatey ou WinGet), faça login e clique de novo em
+                <strong>Conectar direto</strong>. A mensagem “OpenCode não encontrado neste PC” aparece quando
+                o CLI não está no PATH nem nas pastas padrão — se você acabou de instalar, reabra o Dump e
+                tente de novo. Sem o CLI, o chat funciona pelo modo <strong>API key</strong> do OpenCode Go.
               </p>
             </div>
           </details>

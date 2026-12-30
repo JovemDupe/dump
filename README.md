@@ -37,11 +37,13 @@ um mascote de dois olhos que reage ao que acontece.
 2. Execute o instalador. Se o SmartScreen avisar que o aplicativo não é reconhecido, clique em
    Mais informações → Executar assim mesmo. O instalador ainda não tem assinatura de código.
 3. Abra o Dump e clique na engrenagem da ilha (ou no menu da bandeja) para conectar sua IA:
-   - **Direto:** usa o OpenCode instalado no seu PC, com o seu login e os seus modelos, sem chave de API.
-     **O Dump não instala o OpenCode:** o botão **Conectar direto** só detecta o OpenCode CLI. Se ainda
-     não tiver, instale primeiro pelo [opencode.ai](https://opencode.ai), faça login uma vez e só então
-     clique em Conectar direto. Sem o CLI, o status mostra "OpenCode não encontrado neste PC (instale em
-     opencode.ai)" e nada é conectado.
+   - **Direto:** usa o OpenCode instalado no seu PC (versões 1.x e 2.x), com o seu login e os seus modelos,
+     sem chave de API. **O Dump não instala o OpenCode:** o botão **Conectar direto** detecta o OpenCode
+     CLI nas instalações comuns (script oficial, npm, Bun, app desktop, Scoop, Chocolatey e WinGet) e
+     confere também o PATH atual do Windows. Se ainda não tiver, instale primeiro pelo
+     [opencode.ai](https://opencode.ai), faça login uma vez (os modelos grátis funcionam sem login) e só
+     então clique em Conectar direto. Sem o CLI, o status mostra "OpenCode não encontrado neste PC (instale
+     em opencode.ai e reabra o Dump)" e nada é conectado.
    - **API key:** informe a chave do OpenCode Go, que funciona sem instalar o OpenCode CLI. A chave fica
      guardada no cofre do sistema operacional (keyring).
 4. Aperte `Ctrl`+`Shift`+`Space` para mostrar ou esconder a ilha em qualquer aplicativo, ou diga
@@ -88,7 +90,9 @@ O passo a passo com capturas reais de cada tela está no
 
 - O chat usa o OpenCode instalado no PC (sem chave de API; requer o OpenCode CLI instalado) ou o
   OpenCode Go (API). O modelo pode ser escolhido automaticamente pela dificuldade do pedido ou
-  fixado manualmente.
+  fixado manualmente. No modo Direto, o Automático usa o OpenCode Go quando ele está disponível no
+  seu OpenCode; sem OpenCode Go, ele cai automaticamente no modelo grátis DeepSeek V4.1 Flash
+  (texto e imagens, com limite diário) e avisa na tela.
 - Dá para conversar por texto ou voz: a palavra de ativação é “Dump”, e as respostas saem em voz
   local (Kokoro) ou nas vozes do Windows.
 - O Modo Guia aponta na tela onde clicar, sem clicar em nada. Também dá para anexar uma captura

@@ -291,7 +291,7 @@ export function buildPromptView(host: PromptContext): ViewHost {
       modelSel.disabled = host.opencodeStreaming;
       modelSel.title = manual
         ? `${manual.name} — ${tierLabel(manual.tier, manual.limited)}. ${manual.note}`
-        : "Automático: texto no Beam Contributor (OpenCode Go, sem limite); pedidos com imagem (Guia/Tela) no SubQ Savant 1.4 Free (sem limite, enxerga imagens).";
+        : "Automático: usa o OpenCode Go (Beam Contributor / SubQ Savant 1.4) quando disponível no seu OpenCode; sem OpenCode Go, usa o modelo grátis DeepSeek V4.1 Flash (texto e imagens, com limite diário).";
 
       const alert = State.chatAlert;
       alertEl.style.display = alert ? "" : "none";

@@ -53,7 +53,7 @@ export function buildSettingsView(ctx: SettingsContext): ViewHost {
       const info = await Bridge.opencodeInfo();
       ocDirectStatus.textContent = info.available
         ? `OpenCode ${info.version || ""} detectado · sem chave de API`.replace("  ", " ")
-        : "OpenCode não encontrado neste PC (instale em opencode.ai)";
+        : "OpenCode não encontrado neste PC (instale em opencode.ai e reabra o Dump)";
       return info;
     };
 
@@ -70,7 +70,11 @@ export function buildSettingsView(ctx: SettingsContext): ViewHost {
 
     const connectDirect = async () => {
       const info = await refreshOcInfo();
-      if (!info.available) return;
+      if (!info.available) {
+        // The status row already says what is missing; make the failed click audible.
+        Sound.play("error");
+        return;
+      }
       State.settings.opencodeMode = "direct";
       if (!State.activeIntegrations.includes("integration_opencode")) State.activeIntegrations.push("integration_opencode");
       setOcStatus("Conectado");

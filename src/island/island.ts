@@ -57,7 +57,9 @@ import {
   AUTO_MODEL,
   autoModelFor,
   fallbackModel,
+  isGoModel,
   isLimitError,
+  isModelUnavailableError,
   markModelCoolingDown,
   modelById,
   modelsAvailable,
@@ -193,6 +195,12 @@ export class Island {
   /** Assistant message currently receiving streamed OpenCode deltas. */
   private opencodeTurn: { role: string; text: string; activity?: string } | null = null;
   private opencodeStreamPaint = 0;
+  /**
+   * Whether the local OpenCode accepts OpenCode Go models in direct mode:
+   * null = not tried yet, true = a Go model worked, false = Go unavailable.
+   * When false, direct mode never picks/falls back to Go-only models.
+   */
+  private directGoUsable: boolean | null = null;
   /** Pilot Phase A: screenshot captured from the screen, attached to the next chat message. */
   private screenShot: { dataUrl: string; path: string; width: number; height: number } | null = null;
   /** Chat prompt box: keeps the island open while it has text, and is cleared on close. */
@@ -1599,6 +1607,58 @@ export class Island {
     State.notify();
   }
 
+  /**
+   * Models available for selection right now. In direct mode, once a Go model
+   * was refused by the local OpenCode (no OpenCode Go subscription/login), Go
+   * models are hidden unless the caller explicitly allows trying them.
+   */
+  private modelPool(now = Date.now(), allowGo = true): ChatModel[] {
+    const available = modelsAvailable(now);
+    const direct = State.settings.opencodeMode !== "api";
+    const goBlocked = direct && (this.directGoUsable === false || (!allowGo && this.directGoUsable !== true));
+    return goBlocked ? available.filter((m) => !isGoModel(m)) : available;
+  }
+
+  /**
+   * Pick a replacement model after a failed attempt: gone from rotation on a
+   * limit error (6h cooldown), or swapped when the local OpenCode says the
+   * model is unavailable (e.g. OpenCode Go not active on this PC).
+   */
+  private replacementFor(
+    failed: ChatModel,
+    error: string,
+    needsVision: boolean,
+    text: string,
+  ): { model: ChatModel; kind: "limit" | "unavailable" } | null {
+    const now = Date.now();
+    const unavailable = isModelUnavailableError(error);
+    if (!unavailable) markModelCoolingDown(failed.id, now);
+    const direct = State.settings.opencodeMode !== "api";
+    if (direct && isGoModel(failed)) {
+      // Go unavailable, or its monthly limit ran out: stop auto-picking Go
+      // models for this session so later turns go straight to the free model.
+      if (unavailable || /opencode go/i.test(error)) this.directGoUsable = false;
+    }
+    // Replacements never gamble on untested Go models in direct mode.
+    const pool = this.modelPool(now, false).filter((m) => m.id !== failed.id);
+    if (pool.length === 0) return null;
+    if (unavailable) {
+      if (needsVision) {
+        const vision = pickVisionModel(null, now, pool);
+        return vision ? { model: vision, kind: "unavailable" } : null;
+      }
+      const hasFile = State.promptContext?.kind === "file";
+      return { model: autoModelFor(text, hasFile, pool).model, kind: "unavailable" };
+    }
+    let fallback = fallbackModel(failed.id, now, pool);
+    if (!fallback) return null;
+    // A screenshot needs eyes: prefer another available vision model.
+    if (needsVision && !fallback.vision) {
+      fallback = pickVisionModel(null, now, pool) ?? fallback;
+    }
+    return { model: fallback, kind: "limit" };
+  }
+
   /** Pick the chat model: manual pick, or automatic rotation by request difficulty. */
   private resolveModel(
     text: string,
@@ -1607,26 +1667,31 @@ export class Island {
     const visionReason = "a tarefa envolve enxergar a tela (captura anexada)";
     const setting = State.settings.chatModel || AUTO_MODEL;
     const manual = setting !== AUTO_MODEL ? modelById(setting) : undefined;
+    const now = Date.now();
     if (manual) {
       if (needsVision && !manual.vision) {
-        const vm = pickVisionModel(null, Date.now());
+        const vm = pickVisionModel(null, now, this.modelPool(now));
         if (vm) return { model: vm, auto: true, level: null, reason: visionReason };
       }
       return { model: manual, auto: false, level: null, reason: "" };
     }
     if (needsVision) {
-      const vm = pickVisionModel(null, Date.now());
+      const vm = pickVisionModel(null, now, this.modelPool(now));
       if (vm) return { model: vm, auto: true, level: "standard", reason: visionReason };
     }
     const hasFile = State.promptContext?.kind === "file";
-    const choice = autoModelFor(text, hasFile, modelsAvailable());
+    const choice = autoModelFor(text, hasFile, this.modelPool(now));
     return { model: choice.model, auto: true, level: choice.level, reason: choice.reason };
   }
 
   /** Surface a failed chat attempt as a visible error alert (never silent). */
   private reportOutcome(outcome: { ok: boolean; error: string }, model: ChatModel) {
     if (outcome.ok) return;
-    const prefix = isLimitError(outcome.error) ? "Limite atingido" : "Falha no chat";
+    const prefix = isLimitError(outcome.error)
+      ? "Limite atingido"
+      : isModelUnavailableError(outcome.error)
+        ? "Modelo indisponível"
+        : "Falha no chat";
     State.chatAlert = {
       kind: "error",
       text: `${prefix} (${model.name}): ${outcome.error.slice(0, 140)}`,
@@ -1758,7 +1823,7 @@ export class Island {
     saveChatHistory(State.chatHistory);
 
     const pick = this.resolveModel(`${goal} guia tela`, true);
-    const model = pick.model;
+    let model = pick.model;
     State.chatAlert = null;
     if (model.limited || model.tier !== "free") {
       const label =
@@ -1785,45 +1850,70 @@ export class Island {
       const shot = await Bridge.pilotCaptureScreen();
       if (!shot) throw new Error("não consegui capturar a tela");
       const prompt = pilotSystemPrompt(shot.width, shot.height);
-      let raw = "";
-      if (State.settings.opencodeMode === "api") {
-        const apiKey = await Bridge.getSecret("opencode-go-api-key");
-        if (!apiKey) throw new Error("configure a chave da API OpenCode Go ou mude a conexão para Direto");
-        const baseUrl = (await Bridge.getSecret("opencode-go-base-url")) || "https://opencode.ai/inference/go/openai/v1";
-        let lastPaint = 0;
-        raw = await streamChat({
-          apiKey,
-          baseUrl,
-          model: model.id,
-          messages: [
-            { role: "system", content: prompt },
-            {
-              role: "user",
-              content: [
-                { type: "text", text: `Objetivo do usuário: ${goal}` },
-                { type: "image_url", image_url: { url: shot.data_url } },
-              ],
+      const attemptGuide = async (m: ChatModel): Promise<string> => {
+        if (State.settings.opencodeMode === "api") {
+          const apiKey = await Bridge.getSecret("opencode-go-api-key");
+          if (!apiKey) throw new Error("configure a chave da API OpenCode Go ou mude a conexão para Direto");
+          const baseUrl = (await Bridge.getSecret("opencode-go-base-url")) || "https://opencode.ai/inference/go/openai/v1";
+          let lastPaint = 0;
+          return streamChat({
+            apiKey,
+            baseUrl,
+            model: m.id,
+            messages: [
+              { role: "system", content: prompt },
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: `Objetivo do usuário: ${goal}` },
+                  { type: "image_url", image_url: { url: shot.data_url } },
+                ],
+              },
+            ],
+            onDelta: (delta) => {
+              assistant.text += delta;
+              const now = performance.now();
+              if (now - lastPaint > 80) {
+                lastPaint = now;
+                State.notify();
+              }
             },
-          ],
-          onDelta: (delta) => {
-            assistant.text += delta;
-            const now = performance.now();
-            if (now - lastPaint > 80) {
-              lastPaint = now;
-              State.notify();
-            }
-          },
-        });
-      } else {
+          });
+        }
         // Direct mode: the local OpenCode CLI runs through a dedicated agent
         // with ALL tools denied (Rust builds the inline config), so the vision
         // model can only look at the screenshot and answer — it never acts.
         const reply = await Bridge.pilotGuideDirect(
           `${prompt}\n\nObjetivo do usuário: ${goal}`,
-          model.id,
+          m.id,
           shot.path,
         );
-        raw = reply.text;
+        return reply.text;
+      };
+      let raw = "";
+      try {
+        raw = await attemptGuide(model);
+        if (State.settings.opencodeMode !== "api" && isGoModel(model)) this.directGoUsable = true;
+      } catch (err) {
+        const firstMsg = err instanceof Error ? err.message : String(err);
+        const limit = isLimitError(firstMsg);
+        const replacement = limit || isModelUnavailableError(firstMsg)
+          ? this.replacementFor(model, firstMsg, true, `${goal} guia tela`)
+          : null;
+        if (!replacement) throw err;
+        const failed = model;
+        model = replacement.model;
+        assistant.text = "";
+        State.chatAlert = {
+          kind: limit ? "error" : "warn",
+          text: limit
+            ? `Limite de ${failed.name} estourado — tentei o guia com ${model.name} (${tierLabel(model.tier, model.limited)}). ${failed.name} fica fora da rotação por 6h.`
+            : `${failed.name} não está disponível no seu OpenCode — usei ${model.name} (${tierLabel(model.tier, model.limited)}) no guia.`,
+          at: Date.now(),
+        };
+        State.notify();
+        raw = await attemptGuide(model);
+        if (State.settings.opencodeMode !== "api" && isGoModel(model)) this.directGoUsable = true;
       }
       let commands = parseGuideCommands(raw);
       if (commands.length > 0 && guideTargets(commands, 2).length > 0) {
@@ -2451,35 +2541,46 @@ export class Island {
           ? this.streamViaOpenCodeGo(assistant, m, shot?.dataUrl ?? null)
           : this.chatViaOpenCodeDirect(text, assistant, m, shot?.path ?? null);
       let outcome = await attempt(model);
-      if (!outcome.ok && isLimitError(outcome.error)) {
-        // Any exhausted model — free tier included — goes on cooldown and the
-        // turn retries on the next available model with a visible alert.
+      const wasLimit = !outcome.ok && isLimitError(outcome.error);
+      const wasUnavailable = !outcome.ok && isModelUnavailableError(outcome.error);
+      if (wasLimit || wasUnavailable) {
+        // Any exhausted/unavailable model — free tier included — goes on
+        // cooldown or is swapped, and the turn retries on the next available
+        // model with a visible alert. Never silent.
         const failed = model;
-        markModelCoolingDown(failed.id);
-        const rawFallback = fallbackModel(failed.id);
-        // A screenshot needs eyes: prefer another available vision model.
-        const fallback =
-          shot && rawFallback && !rawFallback.vision ? (pickVisionModel(null, Date.now()) ?? rawFallback) : rawFallback;
+        const replacement = this.replacementFor(failed, outcome.error, !!shot, text);
         Sound.play("error");
         assistant.text = "";
-        if (fallback) {
+        if (replacement) {
+          const fallback = replacement.model;
           model = fallback;
           outcome = await attempt(model);
+          if (outcome.ok && !useApi && isGoModel(model)) this.directGoUsable = true;
           if (outcome.ok) {
-            const failedLabel = failed.tier === "free" ? `${failed.name} (grátis)` : failed.name;
-            State.chatAlert = {
-              kind: "error",
-              text: `Limite de ${failedLabel} estourado — respondi com ${fallback.name} (${tierLabel(fallback.tier, fallback.limited)}). ${failed.name} fica fora da rotação por 6h.`,
-              at: Date.now(),
-            };
+            if (wasLimit) {
+              const failedLabel = failed.tier === "free" ? `${failed.name} (grátis)` : failed.name;
+              State.chatAlert = {
+                kind: "error",
+                text: `Limite de ${failedLabel} estourado — respondi com ${fallback.name} (${tierLabel(fallback.tier, fallback.limited)}). ${failed.name} fica fora da rotação por 6h.`,
+                at: Date.now(),
+              };
+            } else {
+              State.chatAlert = {
+                kind: "warn",
+                text: `${failed.name} não está disponível no seu OpenCode — usei ${fallback.name} (${tierLabel(fallback.tier, fallback.limited)}).`,
+                at: Date.now(),
+              };
+            }
           }
-        } else {
+        } else if (wasLimit) {
           State.chatAlert = {
             kind: "error",
             text: `Limite de ${failed.name} estourado — nenhum outro modelo disponível agora (todos em cooldown por 6h).`,
             at: Date.now(),
           };
         }
+      } else if (outcome.ok && !useApi && isGoModel(model)) {
+        this.directGoUsable = true;
       }
       this.reportOutcome(outcome, model);
     } finally {
